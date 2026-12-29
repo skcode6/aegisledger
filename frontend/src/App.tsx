@@ -7,18 +7,23 @@ import {
   CheckCircle2,
   ChevronRight,
   Clock,
+  Cpu,
   CreditCard,
   FlaskConical,
   GitBranch,
   Layers,
+  Loader2,
   Lock,
   RefreshCw,
   Search,
+  ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Store,
   Users,
   X,
 } from "lucide-react";
+import { EntityGraph, type GraphEdge, type GraphNode } from "./components/EntityGraph";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
 
@@ -32,6 +37,15 @@ interface HealthResponse {
     merchants: number;
     transactions: number;
     graph_edges: number;
+  };
+}
+
+interface ModelMetricsResponse {
+  model_type: string;
+  feature_count: number;
+  metrics: {
+    pytorch_mlp: { roc_auc: number; pr_auc: number; brier_score: number };
+    lightgbm_baseline: { roc_auc: number; pr_auc: number; brier_score: number };
   };
 }
 
@@ -61,6 +75,41 @@ interface SampleMerchant {
   reserve_pct: number;
   is_high_risk: boolean;
   risk_archetype: string;
+}
+
+interface RiskDriver {
+  feature: string;
+  label: string;
+  value: number;
+  z_score: number;
+}
+
+interface ScoreResult {
+  entity_id: string;
+  entity_type: "user" | "merchant";
+  name: string;
+  mcc_category?: string;
+  fraud_prob?: number;
+  seller_risk_prob?: number;
+  credit_score?: number;
+  credit_tier?: string;
+  recommended_action: string;
+  eligible_products: string[];
+  risk_drivers: RiskDriver[];
+  features: Record<string, number>;
+  graph: {
+    identity_component_size: number;
+    linked_confirmed_fraud_2hop: number;
+    shared_device_accounts: number;
+    shared_ip_accounts: number;
+    shared_bank_accounts: number;
+    min_hops_to_fraud: number | null;
+    fraud_ring_flag: boolean;
+    subgraph: {
+      nodes: GraphNode[];
+      edges: GraphEdge[];
+    };
+  };
 }
 
 type NavSection = "workbench" | "hitl" | "evals";
@@ -118,6 +167,22 @@ function ArchetypeBadge({ archetype }: { archetype: string }) {
   );
 }
 
+function ActionBadge({ action }: { action: string }) {
+  const map: Record<string, { cls: string; label: string }> = {
+    approve: { cls: "bg-emerald-600 text-white", label: "APPROVE" },
+    manual_review: { cls: "bg-amber-500 text-white", label: "MANUAL REVIEW" },
+    rolling_reserve_15pct: { cls: "bg-amber-600 text-white", label: "15% ROLLING RESERVE" },
+    freeze_account: { cls: "bg-rose-600 text-white", label: "FREEZE ACCOUNT" },
+    freeze_payouts: { cls: "bg-rose-600 text-white", label: "FREEZE PAYOUTS" },
+  };
+  const cfg = map[action] ?? { cls: "bg-slate-800 text-white", label: action.toUpperCase() };
+  return (
+    <span className={`inline-flex items-center rounded-md px-2.5 py-1 font-mono text-xs font-semibold tracking-wide ${cfg.cls}`}>
+      {cfg.label}
+    </span>
+  );
+}
+
 export default function App() {
   const [nav, setNav] = useState<NavSection>("workbench");
   const [entityTab, setEntityTab] = useState<EntityTab>("users");
@@ -125,6 +190,7 @@ export default function App() {
   const [search, setSearch] = useState("");
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [modelMetrics, setModelMetrics] = useState<ModelMetricsResponse | null>(null);
   const [users, setUsers] = useState<SampleUser[]>([]);
   const [merchants, setMerchants] = useState<SampleMerchant[]>([]);
   const [loading, setLoading] = useState(true);
@@ -132,23 +198,29 @@ export default function App() {
 
   const [selectedUser, setSelectedUser] = useState<SampleUser | null>(null);
   const [selectedMerchant, setSelectedMerchant] = useState<SampleMerchant | null>(null);
+  const [scoreResult, setScoreResult] = useState<ScoreResult | null>(null);
+  const [scoring, setScoring] = useState(false);
+  const [scoreError, setScoreError] = useState<string | null>(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [hRes, sRes] = await Promise.all([
+      const [hRes, sRes, mRes] = await Promise.all([
         fetch(`${API_BASE}/health`),
         fetch(`${API_BASE}/api/v1/entities/sample`),
+        fetch(`${API_BASE}/api/v1/models/metrics`),
       ]);
       if (!hRes.ok || !sRes.ok) {
         throw new Error(`API returned status ${hRes.status}/${sRes.status}`);
       }
-      const hData: HealthResponse = await hRes.json();
+      setHealth(await hRes.json());
       const sData = await sRes.json();
-      setHealth(hData);
       setUsers(sData.users);
       setMerchants(sData.merchants);
+      if (mRes.ok) {
+        setModelMetrics(await mRes.json());
+      }
     } catch (err) {
       setError(
         err instanceof Error
@@ -163,6 +235,40 @@ export default function App() {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  const runQuantScore = useCallback(async (type: "user" | "merchant", id: string) => {
+    setScoring(true);
+    setScoreError(null);
+    setScoreResult(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/v1/score/${type}/${id}`);
+      if (!res.ok) throw new Error(`Scoring failed (HTTP ${res.status})`);
+      setScoreResult(await res.json());
+    } catch (err) {
+      setScoreError(err instanceof Error ? err.message : "Failed to score entity");
+    } finally {
+      setScoring(false);
+    }
+  }, []);
+
+  const openUserInspector = (u: SampleUser) => {
+    setSelectedMerchant(null);
+    setSelectedUser(u);
+    runQuantScore("user", u.id);
+  };
+
+  const openMerchantInspector = (m: SampleMerchant) => {
+    setSelectedUser(null);
+    setSelectedMerchant(m);
+    runQuantScore("merchant", m.id);
+  };
+
+  const closeInspector = () => {
+    setSelectedUser(null);
+    setSelectedMerchant(null);
+    setScoreResult(null);
+    setScoreError(null);
+  };
 
   const filteredUsers = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -220,6 +326,11 @@ export default function App() {
       icon: GitBranch,
     },
   ];
+
+  const primaryRiskProb =
+    scoreResult?.entity_type === "user"
+      ? (scoreResult.fraud_prob ?? 0)
+      : (scoreResult?.seller_risk_prob ?? 0);
 
   return (
     <div className="flex min-h-screen bg-[#F6F8FB] text-slate-900">
@@ -289,8 +400,27 @@ export default function App() {
           </nav>
         </div>
 
-        {/* Bottom Environment Telemetry */}
-        <div className="border-t border-white/10 p-4">
+        {/* Bottom Environment & ML Model Telemetry */}
+        <div className="space-y-3 border-t border-white/10 p-4">
+          {modelMetrics && (
+            <div className="rounded-lg bg-indigo-500/10 p-3 ring-1 ring-indigo-400/20">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-indigo-300">
+                <Cpu className="h-3.5 w-3.5" />
+                PyTorch MLP Scorer
+              </div>
+              <div className="mt-2 flex items-center justify-between font-mono text-[11px] text-slate-300">
+                <span>ROC-AUC</span>
+                <span className="text-emerald-400">
+                  {modelMetrics.metrics.pytorch_mlp.roc_auc.toFixed(2)}
+                </span>
+              </div>
+              <div className="mt-1 flex items-center justify-between font-mono text-[11px] text-slate-400">
+                <span>Features</span>
+                <span>{modelMetrics.feature_count} SQL+Graph</span>
+              </div>
+            </div>
+          )}
+
           <div className="rounded-lg bg-white/5 p-3 ring-1 ring-white/10">
             <div className="flex items-center justify-between text-xs">
               <span className="font-medium text-slate-300">Neon PostgreSQL</span>
@@ -300,7 +430,7 @@ export default function App() {
               </span>
             </div>
             <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-400">
-              <span>pgvector + Graph</span>
+              <span>pgvector + NetworkX</span>
               <span className="font-mono uppercase">{health?.env ?? "booting"}</span>
             </div>
           </div>
@@ -322,8 +452,8 @@ export default function App() {
               {nav === "hitl" && "Human-in-the-Loop Escalation Queue"}
               {nav === "evals" && "LLM Evaluation & Model Trade-Off Lab"}
             </h1>
-            <span className="hidden rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-600 sm:inline-block">
-              v0.1 · Slice 1
+            <span className="hidden rounded-md bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-medium text-indigo-700 ring-1 ring-indigo-600/15 sm:inline-block">
+              v0.2 · Quant ML + Graph Live
             </span>
           </div>
 
@@ -424,13 +554,12 @@ export default function App() {
 
               {/* Entity Ledger Card */}
               <section className="mt-6 overflow-hidden rounded-xl border border-slate-200/90 bg-white shadow-2xs">
-                {/* Toolbar */}
                 <div className="flex flex-col gap-4 border-b border-slate-200/80 px-6 py-4 md:flex-row md:items-center md:justify-between">
                   <div className="inline-flex rounded-lg bg-slate-100 p-1">
                     <button
                       onClick={() => {
                         setEntityTab("users");
-                        setSelectedMerchant(null);
+                        closeInspector();
                       }}
                       className={`flex items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-semibold transition ${
                         entityTab === "users"
@@ -444,7 +573,7 @@ export default function App() {
                     <button
                       onClick={() => {
                         setEntityTab("merchants");
-                        setSelectedUser(null);
+                        closeInspector();
                       }}
                       className={`flex items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-semibold transition ${
                         entityTab === "merchants"
@@ -498,7 +627,7 @@ export default function App() {
                           <th className="px-6 py-3">KYC / Tenure</th>
                           <th className="px-6 py-3">Credit Utilization</th>
                           <th className="px-6 py-3">Late (12m)</th>
-                          <th className="px-6 py-3">Ground Truth Scenario</th>
+                          <th className="px-6 py-3">Seeded Scenario</th>
                           <th className="px-6 py-3 text-right">Action</th>
                         </tr>
                       </thead>
@@ -517,7 +646,7 @@ export default function App() {
                           return (
                             <tr
                               key={u.id}
-                              onClick={() => setSelectedUser(u)}
+                              onClick={() => openUserInspector(u)}
                               className="cursor-pointer transition hover:bg-indigo-50/40"
                             >
                               <td className="px-6 py-3.5 font-mono text-xs font-semibold text-indigo-700">
@@ -572,7 +701,7 @@ export default function App() {
                               </td>
                               <td className="px-6 py-3.5 text-right">
                                 <span className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600">
-                                  Inspect
+                                  Score Risk
                                   <ChevronRight className="h-3.5 w-3.5" />
                                 </span>
                               </td>
@@ -590,7 +719,7 @@ export default function App() {
                           <th className="px-6 py-3">Monthly GMV</th>
                           <th className="px-6 py-3">Chargeback Rate</th>
                           <th className="px-6 py-3">Fulfillment</th>
-                          <th className="px-6 py-3">Ground Truth Scenario</th>
+                          <th className="px-6 py-3">Seeded Scenario</th>
                           <th className="px-6 py-3 text-right">Action</th>
                         </tr>
                       </thead>
@@ -600,7 +729,7 @@ export default function App() {
                           return (
                             <tr
                               key={m.id}
-                              onClick={() => setSelectedMerchant(m)}
+                              onClick={() => openMerchantInspector(m)}
                               className="cursor-pointer transition hover:bg-indigo-50/40"
                             >
                               <td className="px-6 py-3.5 font-mono text-xs font-semibold text-indigo-700">
@@ -637,7 +766,7 @@ export default function App() {
                               </td>
                               <td className="px-6 py-3.5 text-right">
                                 <span className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600">
-                                  Inspect
+                                  Score Risk
                                   <ChevronRight className="h-3.5 w-3.5" />
                                 </span>
                               </td>
@@ -654,24 +783,30 @@ export default function App() {
         </main>
       </div>
 
-      {/* Slide-Over Entity Profile Inspector */}
+      {/* Live Quantitative Risk & Graph Inspector Drawer */}
       {(selectedUser || selectedMerchant) && (
-        <div className="fixed inset-0 z-30 flex justify-end bg-slate-900/35 backdrop-blur-[1px]">
-          <div className="flex h-full w-full max-w-md flex-col bg-white shadow-2xl">
+        <div className="fixed inset-0 z-30 flex justify-end bg-slate-900/40 backdrop-blur-[1px]">
+          <div className="flex h-full w-full max-w-2xl flex-col bg-white shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
               <div>
-                <div className="font-mono text-xs font-semibold text-indigo-600">
-                  {selectedUser ? selectedUser.id : selectedMerchant?.id}
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-xs font-semibold text-indigo-600">
+                    {selectedUser ? selectedUser.id : selectedMerchant?.id}
+                  </span>
+                  <ArchetypeBadge
+                    archetype={
+                      selectedUser
+                        ? selectedUser.risk_archetype
+                        : selectedMerchant?.risk_archetype ?? "clean"
+                    }
+                  />
                 </div>
-                <h2 className="text-base font-semibold text-slate-900">
+                <h2 className="mt-0.5 text-lg font-semibold text-slate-900">
                   {selectedUser ? selectedUser.full_name : selectedMerchant?.business_name}
                 </h2>
               </div>
               <button
-                onClick={() => {
-                  setSelectedUser(null);
-                  setSelectedMerchant(null);
-                }}
+                onClick={closeInspector}
                 className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
               >
                 <X className="h-5 w-5" />
@@ -679,94 +814,210 @@ export default function App() {
             </div>
 
             <div className="flex-1 space-y-5 overflow-y-auto p-6">
-              <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-4">
-                <span className="text-xs font-medium text-slate-600">Seeded Scenario</span>
-                <ArchetypeBadge
-                  archetype={
-                    selectedUser
-                      ? selectedUser.risk_archetype
-                      : selectedMerchant?.risk_archetype ?? "clean"
-                  }
-                />
-              </div>
-
-              {selectedUser && (
-                <dl className="grid grid-cols-2 gap-3 text-sm">
-                  <div className="rounded-lg border border-slate-200 p-3">
-                    <dt className="text-xs text-slate-500">Annual Income</dt>
-                    <dd className="mt-1 font-mono font-semibold text-slate-900 tabular-nums">
-                      {money(selectedUser.annual_income)}
-                    </dd>
-                  </div>
-                  <div className="rounded-lg border border-slate-200 p-3">
-                    <dt className="text-xs text-slate-500">Credit Limit</dt>
-                    <dd className="mt-1 font-mono font-semibold text-slate-900 tabular-nums">
-                      {money(selectedUser.credit_limit)}
-                    </dd>
-                  </div>
-                  <div className="rounded-lg border border-slate-200 p-3">
-                    <dt className="text-xs text-slate-500">Current Balance</dt>
-                    <dd className="mt-1 font-mono font-semibold text-slate-900 tabular-nums">
-                      {money(selectedUser.current_balance)}
-                    </dd>
-                  </div>
-                  <div className="rounded-lg border border-slate-200 p-3">
-                    <dt className="text-xs text-slate-500">Confirmed Fraud Flag</dt>
-                    <dd className="mt-1 font-mono font-semibold text-slate-900">
-                      {selectedUser.is_confirmed_fraud ? "TRUE (Known)" : "FALSE (Unflagged)"}
-                    </dd>
-                  </div>
-                </dl>
-              )}
-
-              {selectedMerchant && (
-                <dl className="grid grid-cols-2 gap-3 text-sm">
-                  <div className="rounded-lg border border-slate-200 p-3">
-                    <dt className="text-xs text-slate-500">Monthly GMV</dt>
-                    <dd className="mt-1 font-mono font-semibold text-slate-900 tabular-nums">
-                      {money(selectedMerchant.monthly_gmv)}
-                    </dd>
-                  </div>
-                  <div className="rounded-lg border border-slate-200 p-3">
-                    <dt className="text-xs text-slate-500">Chargeback Rate</dt>
-                    <dd className="mt-1 font-mono font-semibold text-slate-900 tabular-nums">
-                      {(selectedMerchant.chargeback_rate * 100).toFixed(2)}%
-                    </dd>
-                  </div>
-                  <div className="rounded-lg border border-slate-200 p-3">
-                    <dt className="text-xs text-slate-500">Refund Rate</dt>
-                    <dd className="mt-1 font-mono font-semibold text-slate-900 tabular-nums">
-                      {(selectedMerchant.refund_rate * 100).toFixed(2)}%
-                    </dd>
-                  </div>
-                  <div className="rounded-lg border border-slate-200 p-3">
-                    <dt className="text-xs text-slate-500">Rolling Reserve</dt>
-                    <dd className="mt-1 font-mono font-semibold text-slate-900 tabular-nums">
-                      {Math.round(selectedMerchant.reserve_pct * 100)}%
-                    </dd>
-                  </div>
-                </dl>
-              )}
-
-              <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/60 p-4">
-                <div className="text-xs font-semibold text-indigo-900">
-                  Next Up: Slice 2 &amp; Slice 3 Intelligence
+              {scoring && (
+                <div className="flex items-center justify-center gap-3 rounded-xl border border-indigo-100 bg-indigo-50/50 py-10 text-sm font-medium text-indigo-700">
+                  <Loader2 className="h-5 w-5 animate-spin" />
+                  Running SQL velocity, 2-hop graph traversal &amp; PyTorch MLP scorer...
                 </div>
-                <p className="mt-1 text-xs leading-relaxed text-indigo-800/80">
-                  In Slice 2, clicking below will trigger real-time SQL velocity aggregation,
-                  2-hop NetworkX fraud-ring graph traversal, and PyTorch/LightGBM risk scoring.
-                  In Slice 3, the LangGraph multi-agent adjudicator will stream its full policy-cited verdict here.
-                </p>
-              </div>
+              )}
+
+              {scoreError && (
+                <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-xs text-rose-800">
+                  {scoreError}
+                </div>
+              )}
+
+              {scoreResult && !scoring && (
+                <>
+                  {/* Decision Banner */}
+                  <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-slate-900 p-5 text-white">
+                    <div>
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                        Quantitative Risk Decision
+                      </div>
+                      <div className="mt-1.5 flex items-center gap-2.5">
+                        <ActionBadge action={scoreResult.recommended_action} />
+                        {scoreResult.graph.fraud_ring_flag && (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-rose-500/20 px-2 py-1 text-xs font-medium text-rose-200 ring-1 ring-rose-400/30">
+                            <ShieldAlert className="h-3.5 w-3.5" />
+                            Ring Link ({scoreResult.graph.linked_confirmed_fraud_2hop} confirmed)
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-5">
+                      <div className="text-right">
+                        <div className="text-[11px] text-slate-400">
+                          {scoreResult.entity_type === "user" ? "Fraud Prob" : "Seller Risk"}
+                        </div>
+                        <div
+                          className={`font-mono text-2xl font-bold tabular-nums ${
+                            primaryRiskProb >= 0.7
+                              ? "text-rose-400"
+                              : primaryRiskProb >= 0.35
+                                ? "text-amber-400"
+                                : "text-emerald-400"
+                          }`}
+                        >
+                          {(primaryRiskProb * 100).toFixed(1)}%
+                        </div>
+                      </div>
+
+                      {scoreResult.credit_tier && (
+                        <div className="border-l border-white/15 pl-5 text-right">
+                          <div className="text-[11px] text-slate-400">Credit Quality</div>
+                          <div className="font-mono text-2xl font-bold tabular-nums text-white">
+                            Tier {scoreResult.credit_tier}
+                            <span className="ml-1.5 text-xs font-normal text-slate-400">
+                              ({scoreResult.credit_score})
+                            </span>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Visual 2-Hop Identity Graph */}
+                  <EntityGraph
+                    nodes={scoreResult.graph.subgraph.nodes}
+                    edges={scoreResult.graph.subgraph.edges}
+                    fraudRingFlag={scoreResult.graph.fraud_ring_flag}
+                  />
+
+                  {/* Top Risk Drivers & Eligible Products */}
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                    <div className="rounded-xl border border-slate-200 p-4">
+                      <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                        Top Statistical Risk Drivers
+                      </div>
+                      {scoreResult.risk_drivers.length === 0 ? (
+                        <p className="mt-3 text-xs text-emerald-700">
+                          No anomalous statistical or graph signals detected above baseline.
+                        </p>
+                      ) : (
+                        <ul className="mt-3 space-y-2.5">
+                          {scoreResult.risk_drivers.map((d) => (
+                            <li
+                              key={d.feature}
+                              className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2 text-xs"
+                            >
+                              <span className="font-medium text-slate-800">{d.label}</span>
+                              <span className="shrink-0 font-mono font-semibold text-rose-600 tabular-nums">
+                                {d.value} (z={d.z_score})
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+
+                    <div className="rounded-xl border border-slate-200 p-4">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500">
+                        <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
+                        Eligible Financial Products
+                      </div>
+                      {scoreResult.eligible_products.length === 0 ? (
+                        <p className="mt-3 text-xs text-rose-700">
+                          Account blocked from all credit, BNPL, and instant-payout offers under risk policy.
+                        </p>
+                      ) : (
+                        <ul className="mt-3 space-y-2">
+                          {scoreResult.eligible_products.map((prod) => (
+                            <li
+                              key={prod}
+                              className="flex items-center gap-2 rounded-lg bg-emerald-50/70 px-3 py-2 text-xs font-medium text-emerald-900 ring-1 ring-emerald-600/15"
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                              {prod}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Key SQL Telemetry Strip */}
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    {scoreResult.entity_type === "user" ? (
+                      <>
+                        <div className="rounded-lg border border-slate-200 p-3">
+                          <div className="text-[11px] text-slate-500">72h Spend</div>
+                          <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">
+                            {money(scoreResult.features.txn_volume_72h ?? 0)}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-slate-200 p-3">
+                          <div className="text-[11px] text-slate-500">72h Velocity Share</div>
+                          <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">
+                            {Math.round((scoreResult.features.velocity_spike_ratio ?? 0) * 100)}%
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-slate-200 p-3">
+                          <div className="text-[11px] text-slate-500">Chargeback Ratio</div>
+                          <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">
+                            {((scoreResult.features.chargeback_ratio ?? 0) * 100).toFixed(1)}%
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-slate-200 p-3">
+                          <div className="text-[11px] text-slate-500">Graph Cluster Size</div>
+                          <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">
+                            {scoreResult.graph.identity_component_size} nodes
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="rounded-lg border border-slate-200 p-3">
+                          <div className="text-[11px] text-slate-500">Monthly GMV</div>
+                          <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">
+                            {money(scoreResult.features.monthly_gmv ?? 0)}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-slate-200 p-3">
+                          <div className="text-[11px] text-slate-500">Chargeback Rate</div>
+                          <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">
+                            {((scoreResult.features.chargeback_rate ?? 0) * 100).toFixed(2)}%
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-slate-200 p-3">
+                          <div className="text-[11px] text-slate-500">Unique Buyers</div>
+                          <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">
+                            {scoreResult.features.unique_buyers ?? 0}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-slate-200 p-3">
+                          <div className="text-[11px] text-slate-500">Shared Bank Links</div>
+                          <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">
+                            {scoreResult.graph.shared_bank_accounts} accounts
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
 
-            <div className="border-t border-slate-200 p-4">
+            <div className="flex items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-6 py-3.5">
+              <button
+                onClick={() => {
+                  if (selectedUser) runQuantScore("user", selectedUser.id);
+                  if (selectedMerchant) runQuantScore("merchant", selectedMerchant.id);
+                }}
+                disabled={scoring}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${scoring ? "animate-spin" : ""}`} />
+                Re-score
+              </button>
+
               <button
                 disabled
-                className="flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white opacity-60"
+                className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white opacity-60"
               >
                 <ShieldCheck className="h-4 w-4" />
-                Run Quantitative + Multi-Agent Investigation (Slice 2)
+                Run Multi-Agent Policy Adjudicator (Slice 3)
               </button>
             </div>
           </div>

@@ -1,6 +1,6 @@
 import time
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.db import get_db
 from app.core.models import EntityEdge, Merchant, Transaction, User
+from app.ml.scorer import load_model_artifact, score_merchant, score_user
 
 app = FastAPI(
     title=settings.app_name,
@@ -123,4 +124,37 @@ def sample_entities(db: Session = Depends(get_db)) -> dict:
             }
             for m in merchants
         ],
+    }
+
+
+@app.get("/api/v1/score/{entity_type}/{entity_id}")
+def score_entity(
+    entity_type: str,
+    entity_id: str,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Run real-time SQL velocity, 2-hop graph detection, and PyTorch ML scoring."""
+    et = entity_type.lower().strip()
+    try:
+        if et == "user":
+            return score_user(db, entity_id)
+        if et == "merchant":
+            return score_merchant(db, entity_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    raise HTTPException(
+        status_code=400, detail="entity_type must be 'user' or 'merchant'"
+    )
+
+
+@app.get("/api/v1/models/metrics")
+def model_metrics() -> dict:
+    """Expose offline PyTorch MLP vs LightGBM evaluation metrics."""
+    artifact = load_model_artifact()
+    return {
+        "model_type": artifact["model_type"],
+        "trained_at": artifact["trained_at"],
+        "feature_count": len(artifact["feature_names"]),
+        "metrics": artifact["metrics"],
     }
