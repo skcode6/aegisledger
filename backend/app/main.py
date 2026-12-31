@@ -10,6 +10,7 @@ from app.agents.adjudicator import list_cases, resolve_hitl_case, run_investigat
 from app.core.config import settings
 from app.core.db import get_db
 from app.core.models import EntityEdge, Merchant, Transaction, User
+from app.evals.run_eval import load_eval_report, run_full_evaluation
 from app.mcp_tools.risk_tools import MCP_TOOL_MANIFEST
 from app.ml.scorer import load_model_artifact, score_merchant, score_user
 from app.rag.retriever import search_policies
@@ -249,3 +250,15 @@ def resolve_case(
     except ValueError as exc:
         code = 404 if "not found" in str(exc).lower() else 400
         raise HTTPException(status_code=code, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/evals/summary")
+def get_eval_summary() -> dict:
+    """Return the latest 50-scenario benchmark report, HF artifact telemetry, and model trade-offs."""
+    return load_eval_report()
+
+
+@app.post("/api/v1/evals/run")
+def trigger_eval_run(live_llms: bool = False) -> dict:
+    """Re-run the 50-scenario risk, RAG, and adversarial guardrail benchmark."""
+    return run_full_evaluation(include_live_llms=live_llms)

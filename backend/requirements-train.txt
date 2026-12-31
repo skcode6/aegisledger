@@ -2,3 +2,8 @@
 scikit-learn>=1.6
 lightgbm>=4.6
 torch>=2.5
+safetensors>=0.5
+huggingface_hub>=0.28
+sentence-transformers>=3.4
+datasets>=3.2
+psutil>=6.1

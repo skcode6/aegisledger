@@ -15,7 +15,6 @@ import {
   GitBranch,
   Layers,
   Loader2,
-  Lock,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -33,6 +32,7 @@ import {
   type RiskCaseItem,
   type ToolTraceEntry,
 } from "./components/HitlQueue";
+import { EvalLab } from "./components/EvalLab";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
 
@@ -505,11 +505,11 @@ export default function App() {
               }`}
             >
               <span className="flex items-center gap-3">
-                <FlaskConical className="h-4 w-4 text-slate-400" />
+                <FlaskConical className="h-4 w-4 text-emerald-400" />
                 Eval &amp; Trade-Off Lab
               </span>
-              <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                Slice 4
+              <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-400/30">
+                50 Evals
               </span>
             </button>
           </nav>
@@ -568,7 +568,7 @@ export default function App() {
               {nav === "evals" && "LLM Evaluation & Model Trade-Off Lab"}
             </h1>
             <span className="hidden rounded-md bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-medium text-indigo-700 ring-1 ring-indigo-600/15 sm:inline-block">
-              v0.3 · LangGraph + RAG + HITL
+              v1.0 · Quant + LangGraph + HF Eval
             </span>
           </div>
 
@@ -633,24 +633,7 @@ export default function App() {
               }}
             />
           ) : nav === "evals" ? (
-            <div className="rounded-2xl border border-slate-200 bg-white p-12 text-center shadow-2xs">
-              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600">
-                <Lock className="h-6 w-6" />
-              </div>
-              <h2 className="mt-4 text-lg font-semibold text-slate-900">
-                Model Evaluation &amp; Hugging Face Lab unlocks in Slice 4
-              </h2>
-              <p className="mx-auto mt-2 max-w-md text-sm text-slate-500">
-                Compare Gemini 3.5 Flash-Lite, Groq Llama 3.3, and Hugging Face embeddings across
-                50+ golden fintech scenarios for accuracy, citation faithfulness, latency, and RAM.
-              </p>
-              <button
-                onClick={() => setNav("workbench")}
-                className="mt-6 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
-              >
-                Return to Risk Workbench
-              </button>
-            </div>
+            <EvalLab apiBase={API_BASE} />
           ) : (
             <>
               {/* KPI Telemetry Grid */}
@@ -1041,7 +1024,11 @@ export default function App() {
 
                       {investigation.fallback_reason && (
                         <div className="rounded-lg bg-white/80 px-3 py-1.5 text-[11px] text-slate-600 ring-1 ring-slate-200/80">
-                          Engine mode: <span className="font-mono font-semibold">{investigation.provider_used}</span> ({investigation.fallback_reason})
+                          Engine mode:{" "}
+                          <span className="font-mono font-semibold">
+                            {investigation.provider_used}
+                          </span>{" "}
+                          ({investigation.fallback_reason})
                         </div>
                       )}
 
