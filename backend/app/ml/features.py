@@ -11,6 +11,13 @@ from app.graph.engine import analyze_entity_graph
 HIGH_RISK_MCCS = {"Digital Gift Cards", "Travel & Ticketing"}
 
 
+def _ledger_cutoff_72h(db: Session) -> datetime:
+    """Anchor the 72h window to the latest ledger transaction so demo data never ages out."""
+    latest_ts = db.scalar(select(func.max(Transaction.created_at)))
+    anchor = latest_ts if latest_ts is not None else datetime.now(timezone.utc)
+    return anchor - timedelta(hours=72)
+
+
 def extract_user_features(
     db: Session,
     user_id: str,
@@ -21,7 +28,7 @@ def extract_user_features(
     if user is None:
         raise ValueError(f"User not found: {user_id}")
 
-    cutoff_72h = datetime.now(timezone.utc) - timedelta(hours=72)
+    cutoff_72h = _ledger_cutoff_72h(db)
 
     row = db.execute(
         select(
@@ -104,7 +111,7 @@ def extract_merchant_features(
     if merchant is None:
         raise ValueError(f"Merchant not found: {merchant_id}")
 
-    cutoff_72h = datetime.now(timezone.utc) - timedelta(hours=72)
+    cutoff_72h = _ledger_cutoff_72h(db)
 
     row = db.execute(
         select(

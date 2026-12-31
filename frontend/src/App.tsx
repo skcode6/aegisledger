@@ -3,6 +3,8 @@ import {
   Activity,
   AlertTriangle,
   ArrowLeftRight,
+  BookOpen,
+  Bot,
   Building2,
   CheckCircle2,
   ChevronRight,
@@ -20,10 +22,17 @@ import {
   ShieldCheck,
   Sparkles,
   Store,
+  Terminal,
   Users,
   X,
 } from "lucide-react";
 import { EntityGraph, type GraphEdge, type GraphNode } from "./components/EntityGraph";
+import {
+  HitlQueue,
+  type AdjudicationMemo,
+  type RiskCaseItem,
+  type ToolTraceEntry,
+} from "./components/HitlQueue";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
 
@@ -112,9 +121,39 @@ interface ScoreResult {
   };
 }
 
+interface RetrievedPolicy {
+  policy_id: string;
+  domain: string;
+  title: string;
+  severity: string;
+  content: string;
+  vector_similarity: number;
+  lexical_overlap: number;
+  hybrid_score: number;
+}
+
+interface InvestigationResult {
+  case_id: string;
+  entity_id: string;
+  entity_type: "user" | "merchant";
+  entity_name: string;
+  requires_hitl: boolean;
+  hitl_status: string;
+  provider_used: string;
+  model_used: string;
+  llm_latency_ms: number;
+  total_latency_ms: number;
+  fallback_reason: string | null;
+  memo: AdjudicationMemo;
+  retrieved_policies: RetrievedPolicy[];
+  tool_trace: ToolTraceEntry[];
+  score: ScoreResult;
+}
+
 type NavSection = "workbench" | "hitl" | "evals";
 type EntityTab = "users" | "merchants";
 type RiskFilter = "all" | "clean" | "elevated";
+type LlmProvider = "auto" | "gemini" | "groq" | "deterministic";
 
 const money = (v: number) =>
   new Intl.NumberFormat("en-US", {
@@ -177,7 +216,9 @@ function ActionBadge({ action }: { action: string }) {
   };
   const cfg = map[action] ?? { cls: "bg-slate-800 text-white", label: action.toUpperCase() };
   return (
-    <span className={`inline-flex items-center rounded-md px-2.5 py-1 font-mono text-xs font-semibold tracking-wide ${cfg.cls}`}>
+    <span
+      className={`inline-flex items-center rounded-md px-2.5 py-1 font-mono text-xs font-semibold tracking-wide ${cfg.cls}`}
+    >
       {cfg.label}
     </span>
   );
@@ -193,7 +234,9 @@ export default function App() {
   const [modelMetrics, setModelMetrics] = useState<ModelMetricsResponse | null>(null);
   const [users, setUsers] = useState<SampleUser[]>([]);
   const [merchants, setMerchants] = useState<SampleMerchant[]>([]);
+  const [cases, setCases] = useState<RiskCaseItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [casesLoading, setCasesLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [selectedUser, setSelectedUser] = useState<SampleUser | null>(null);
@@ -202,14 +245,35 @@ export default function App() {
   const [scoring, setScoring] = useState(false);
   const [scoreError, setScoreError] = useState<string | null>(null);
 
+  const [provider, setProvider] = useState<LlmProvider>("auto");
+  const [investigating, setInvestigating] = useState(false);
+  const [investigation, setInvestigation] = useState<InvestigationResult | null>(null);
+  const [investigateError, setInvestigateError] = useState<string | null>(null);
+
+  const loadCases = useCallback(async () => {
+    setCasesLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/v1/cases?limit=40`);
+      if (res.ok) {
+        const data = await res.json();
+        setCases(data.cases ?? []);
+      }
+    } catch {
+      // Non-fatal; main error banner handles offline API
+    } finally {
+      setCasesLoading(false);
+    }
+  }, []);
+
   const loadData = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [hRes, sRes, mRes] = await Promise.all([
+      const [hRes, sRes, mRes, cRes] = await Promise.all([
         fetch(`${API_BASE}/health`),
         fetch(`${API_BASE}/api/v1/entities/sample`),
         fetch(`${API_BASE}/api/v1/models/metrics`),
+        fetch(`${API_BASE}/api/v1/cases?limit=40`),
       ]);
       if (!hRes.ok || !sRes.ok) {
         throw new Error(`API returned status ${hRes.status}/${sRes.status}`);
@@ -218,8 +282,10 @@ export default function App() {
       const sData = await sRes.json();
       setUsers(sData.users);
       setMerchants(sData.merchants);
-      if (mRes.ok) {
-        setModelMetrics(await mRes.json());
+      if (mRes.ok) setModelMetrics(await mRes.json());
+      if (cRes.ok) {
+        const cData = await cRes.json();
+        setCases(cData.cases ?? []);
       }
     } catch (err) {
       setError(
@@ -240,6 +306,8 @@ export default function App() {
     setScoring(true);
     setScoreError(null);
     setScoreResult(null);
+    setInvestigation(null);
+    setInvestigateError(null);
     try {
       const res = await fetch(`${API_BASE}/api/v1/score/${type}/${id}`);
       if (!res.ok) throw new Error(`Scoring failed (HTTP ${res.status})`);
@@ -250,6 +318,37 @@ export default function App() {
       setScoring(false);
     }
   }, []);
+
+  const runMultiAgentAdjudicator = async () => {
+    const entityType = selectedUser ? "user" : selectedMerchant ? "merchant" : null;
+    const entityId = selectedUser ? selectedUser.id : selectedMerchant?.id ?? null;
+    if (!entityType || !entityId) return;
+
+    setInvestigating(true);
+    setInvestigateError(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/v1/investigate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          entity_type: entityType,
+          entity_id: entityId,
+          provider,
+        }),
+      });
+      if (!res.ok) throw new Error(`Adjudication failed (HTTP ${res.status})`);
+      const data: InvestigationResult = await res.json();
+      setInvestigation(data);
+      setScoreResult(data.score);
+      await loadCases();
+    } catch (err) {
+      setInvestigateError(
+        err instanceof Error ? err.message : "Multi-agent investigation failed"
+      );
+    } finally {
+      setInvestigating(false);
+    }
+  };
 
   const openUserInspector = (u: SampleUser) => {
     setSelectedMerchant(null);
@@ -268,6 +367,8 @@ export default function App() {
     setSelectedMerchant(null);
     setScoreResult(null);
     setScoreError(null);
+    setInvestigation(null);
+    setInvestigateError(null);
   };
 
   const filteredUsers = useMemo(() => {
@@ -299,6 +400,11 @@ export default function App() {
       );
     });
   }, [merchants, search, riskFilter]);
+
+  const pendingHitlCount = useMemo(
+    () => cases.filter((c) => c.hitl_status === "pending_review").length,
+    [cases]
+  );
 
   const kpis = [
     {
@@ -365,7 +471,10 @@ export default function App() {
             </button>
 
             <button
-              onClick={() => setNav("hitl")}
+              onClick={() => {
+                setNav("hitl");
+                loadCases();
+              }}
               className={`flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-sm font-medium transition ${
                 nav === "hitl"
                   ? "bg-white/10 text-white"
@@ -373,11 +482,17 @@ export default function App() {
               }`}
             >
               <span className="flex items-center gap-3">
-                <Clock className="h-4 w-4 text-slate-400" />
+                <Clock className="h-4 w-4 text-amber-400" />
                 HITL Review Queue
               </span>
-              <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                Slice 3
+              <span
+                className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                  pendingHitlCount > 0
+                    ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/30"
+                    : "bg-white/10 text-slate-300"
+                }`}
+              >
+                {pendingHitlCount}
               </span>
             </button>
 
@@ -406,7 +521,7 @@ export default function App() {
             <div className="rounded-lg bg-indigo-500/10 p-3 ring-1 ring-indigo-400/20">
               <div className="flex items-center gap-1.5 text-xs font-medium text-indigo-300">
                 <Cpu className="h-3.5 w-3.5" />
-                PyTorch MLP Scorer
+                PyTorch + LangGraph
               </div>
               <div className="mt-2 flex items-center justify-between font-mono text-[11px] text-slate-300">
                 <span>ROC-AUC</span>
@@ -415,8 +530,8 @@ export default function App() {
                 </span>
               </div>
               <div className="mt-1 flex items-center justify-between font-mono text-[11px] text-slate-400">
-                <span>Features</span>
-                <span>{modelMetrics.feature_count} SQL+Graph</span>
+                <span>Audit Cases</span>
+                <span>{cases.length} persisted</span>
               </div>
             </div>
           )}
@@ -430,7 +545,7 @@ export default function App() {
               </span>
             </div>
             <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-400">
-              <span>pgvector + NetworkX</span>
+              <span>pgvector + MCP</span>
               <span className="font-mono uppercase">{health?.env ?? "booting"}</span>
             </div>
           </div>
@@ -453,7 +568,7 @@ export default function App() {
               {nav === "evals" && "LLM Evaluation & Model Trade-Off Lab"}
             </h1>
             <span className="hidden rounded-md bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-medium text-indigo-700 ring-1 ring-indigo-600/15 sm:inline-block">
-              v0.2 · Quant ML + Graph Live
+              v0.3 · LangGraph + RAG + HITL
             </span>
           </div>
 
@@ -505,20 +620,29 @@ export default function App() {
             </div>
           )}
 
-          {nav !== "workbench" ? (
+          {nav === "hitl" ? (
+            <HitlQueue
+              apiBase={API_BASE}
+              cases={cases}
+              loading={casesLoading}
+              onRefresh={loadCases}
+              onCaseResolved={(updated) => {
+                setCases((prev) =>
+                  prev.map((c) => (c.case_id === updated.case_id ? updated : c))
+                );
+              }}
+            />
+          ) : nav === "evals" ? (
             <div className="rounded-2xl border border-slate-200 bg-white p-12 text-center shadow-2xs">
               <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600">
                 <Lock className="h-6 w-6" />
               </div>
               <h2 className="mt-4 text-lg font-semibold text-slate-900">
-                {nav === "hitl"
-                  ? "HITL Escalation Queue unlocks in Slice 3"
-                  : "Model Evaluation Benchmark Lab unlocks in Slice 4"}
+                Model Evaluation &amp; Hugging Face Lab unlocks in Slice 4
               </h2>
               <p className="mx-auto mt-2 max-w-md text-sm text-slate-500">
-                {nav === "hitl"
-                  ? "Once our LangGraph multi-agent adjudicator is wired up, borderline risk cases will pause here for analyst sign-off and audit logging."
-                  : "Compare Gemini Flash, Flash-Lite, and Groq open-weight models across 50+ golden fintech scenarios for accuracy, citation faithfulness, latency, and cost."}
+                Compare Gemini 3.5 Flash-Lite, Groq Llama 3.3, and Hugging Face embeddings across
+                50+ golden fintech scenarios for accuracy, citation faithfulness, latency, and RAM.
               </p>
               <button
                 onClick={() => setNav("workbench")}
@@ -701,7 +825,7 @@ export default function App() {
                               </td>
                               <td className="px-6 py-3.5 text-right">
                                 <span className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600">
-                                  Score Risk
+                                  Investigate
                                   <ChevronRight className="h-3.5 w-3.5" />
                                 </span>
                               </td>
@@ -766,7 +890,7 @@ export default function App() {
                               </td>
                               <td className="px-6 py-3.5 text-right">
                                 <span className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600">
-                                  Score Risk
+                                  Investigate
                                   <ChevronRight className="h-3.5 w-3.5" />
                                 </span>
                               </td>
@@ -783,7 +907,7 @@ export default function App() {
         </main>
       </div>
 
-      {/* Live Quantitative Risk & Graph Inspector Drawer */}
+      {/* Live Quantitative Risk, Graph & Multi-Agent Adjudicator Drawer */}
       {(selectedUser || selectedMerchant) && (
         <div className="fixed inset-0 z-30 flex justify-end bg-slate-900/40 backdrop-blur-[1px]">
           <div className="flex h-full w-full max-w-2xl flex-col bg-white shadow-2xl">
@@ -836,7 +960,12 @@ export default function App() {
                         Quantitative Risk Decision
                       </div>
                       <div className="mt-1.5 flex items-center gap-2.5">
-                        <ActionBadge action={scoreResult.recommended_action} />
+                        <ActionBadge
+                          action={
+                            investigation?.memo.recommended_action ??
+                            scoreResult.recommended_action
+                          }
+                        />
                         {scoreResult.graph.fraud_ring_flag && (
                           <span className="inline-flex items-center gap-1 rounded-md bg-rose-500/20 px-2 py-1 text-xs font-medium text-rose-200 ring-1 ring-rose-400/30">
                             <ShieldAlert className="h-3.5 w-3.5" />
@@ -877,6 +1006,150 @@ export default function App() {
                       )}
                     </div>
                   </div>
+
+                  {/* Multi-Agent Policy Adjudicator Output */}
+                  {investigateError && (
+                    <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-xs text-rose-800">
+                      {investigateError}
+                    </div>
+                  )}
+
+                  {investigating && (
+                    <div className="flex items-center gap-3 rounded-xl border border-indigo-200 bg-indigo-50/70 p-4 text-xs font-medium text-indigo-800">
+                      <Loader2 className="h-4 w-4 animate-spin text-indigo-600" />
+                      Executing LangGraph workflow: quant_agent → policy_agent (pgvector RAG) →
+                      adjudicator_agent → hitl_router...
+                    </div>
+                  )}
+
+                  {investigation && !investigating && (
+                    <div className="space-y-4 rounded-xl border border-indigo-200 bg-indigo-50/35 p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Bot className="h-4 w-4 text-indigo-600" />
+                          <span className="text-xs font-bold uppercase tracking-wider text-indigo-900">
+                            Multi-Agent Adjudication Memo · {investigation.case_id}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 font-mono text-[11px]">
+                          <span className="rounded bg-white px-2 py-0.5 text-slate-700 ring-1 ring-slate-200">
+                            {investigation.model_used}
+                          </span>
+                          <span className="text-slate-500">{investigation.total_latency_ms}ms</span>
+                        </div>
+                      </div>
+
+                      {investigation.fallback_reason && (
+                        <div className="rounded-lg bg-white/80 px-3 py-1.5 text-[11px] text-slate-600 ring-1 ring-slate-200/80">
+                          Engine mode: <span className="font-mono font-semibold">{investigation.provider_used}</span> ({investigation.fallback_reason})
+                        </div>
+                      )}
+
+                      <div className="space-y-2 rounded-lg bg-white p-3.5 ring-1 ring-slate-200/80">
+                        <p className="text-xs font-semibold text-slate-900">
+                          {investigation.memo.executive_summary}
+                        </p>
+                        <p className="text-xs leading-relaxed text-slate-600">
+                          {investigation.memo.detailed_rationale}
+                        </p>
+
+                        {/* Grounded Policy Citations */}
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                          {investigation.memo.citations.map((cid) => (
+                            <span
+                              key={cid}
+                              className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-700 ring-1 ring-indigo-600/20"
+                            >
+                              <BookOpen className="h-3 w-3" />
+                              {cid}
+                            </span>
+                          ))}
+                        </div>
+
+                        {/* Next Steps */}
+                        <ul className="space-y-1 border-t border-slate-100 pt-2.5 text-xs text-slate-700">
+                          {investigation.memo.next_steps.map((step, i) => (
+                            <li key={i} className="flex items-start gap-2">
+                              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-500" />
+                              <span>{step}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+
+                      {/* HITL Routing Status */}
+                      <div
+                        className={`flex flex-wrap items-center justify-between gap-2 rounded-lg px-3.5 py-2.5 text-xs ${
+                          investigation.requires_hitl
+                            ? "bg-amber-50 text-amber-900 ring-1 ring-amber-600/20"
+                            : "bg-emerald-50 text-emerald-900 ring-1 ring-emerald-600/20"
+                        }`}
+                      >
+                        <span className="font-medium">
+                          {investigation.requires_hitl
+                            ? "Escalated to HITL Review Queue (pending analyst sign-off)."
+                            : "Auto-closed cleanly under policy compliance guardrails."}
+                        </span>
+                        {investigation.requires_hitl && (
+                          <button
+                            onClick={() => {
+                              closeInspector();
+                              setNav("hitl");
+                              loadCases();
+                            }}
+                            className="rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700"
+                          >
+                            Open HITL Queue →
+                          </button>
+                        )}
+                      </div>
+
+                      {/* MCP Tool Execution Trace */}
+                      <div className="rounded-lg bg-slate-900 p-3 text-[11px] text-slate-200">
+                        <div className="mb-2 flex items-center gap-1.5 font-semibold uppercase tracking-wider text-slate-400">
+                          <Terminal className="h-3.5 w-3.5 text-indigo-400" />
+                          MCP Tool Trace ({investigation.tool_trace.length} calls)
+                        </div>
+                        <div className="space-y-1.5 font-mono">
+                          {investigation.tool_trace.map((tr, idx) => (
+                            <div
+                              key={`${tr.tool}-${idx}`}
+                              className="flex items-start justify-between gap-2 border-b border-white/10 pb-1 last:border-b-0 last:pb-0"
+                            >
+                              <div className="min-w-0">
+                                <span className="text-indigo-300">{tr.tool}</span>{" "}
+                                <span className="text-slate-400">→ {tr.summary}</span>
+                              </div>
+                              <span className="shrink-0 text-emerald-400">{tr.latency_ms}ms</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Retrieved pgvector Policy Clauses */}
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                          Retrieved Neon pgvector Policies
+                        </div>
+                        {investigation.retrieved_policies.slice(0, 3).map((pol) => (
+                          <div
+                            key={pol.policy_id}
+                            className="flex items-center justify-between gap-3 rounded-lg bg-white px-3 py-2 text-xs ring-1 ring-slate-200/80"
+                          >
+                            <div className="min-w-0">
+                              <span className="font-mono font-semibold text-indigo-700">
+                                [{pol.policy_id}]
+                              </span>{" "}
+                              <span className="text-slate-800">{pol.title}</span>
+                            </div>
+                            <span className="shrink-0 font-mono text-[11px] text-slate-500">
+                              score={pol.hybrid_score.toFixed(2)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Visual 2-Hop Identity Graph */}
                   <EntityGraph
@@ -919,7 +1192,8 @@ export default function App() {
                       </div>
                       {scoreResult.eligible_products.length === 0 ? (
                         <p className="mt-3 text-xs text-rose-700">
-                          Account blocked from all credit, BNPL, and instant-payout offers under risk policy.
+                          Account blocked from all credit, BNPL, and instant-payout offers under
+                          risk policy.
                         </p>
                       ) : (
                         <ul className="mt-3 space-y-2">
@@ -999,25 +1273,45 @@ export default function App() {
               )}
             </div>
 
-            <div className="flex items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-6 py-3.5">
-              <button
-                onClick={() => {
-                  if (selectedUser) runQuantScore("user", selectedUser.id);
-                  if (selectedMerchant) runQuantScore("merchant", selectedMerchant.id);
-                }}
-                disabled={scoring}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${scoring ? "animate-spin" : ""}`} />
-                Re-score
-              </button>
+            {/* Bottom Adjudicator Action Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-6 py-3.5">
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => {
+                    if (selectedUser) runQuantScore("user", selectedUser.id);
+                    if (selectedMerchant) runQuantScore("merchant", selectedMerchant.id);
+                  }}
+                  disabled={scoring || investigating}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${scoring ? "animate-spin" : ""}`} />
+                  Re-score
+                </button>
+
+                <select
+                  value={provider}
+                  onChange={(e) => setProvider(e.target.value as LlmProvider)}
+                  aria-label="LLM provider"
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 focus:border-indigo-500 focus:outline-none"
+                >
+                  <option value="auto">Auto (Gemini → Groq → Policy)</option>
+                  <option value="gemini">Gemini 3.5 Flash-Lite</option>
+                  <option value="groq">Groq Llama 3.3</option>
+                  <option value="deterministic">Deterministic Policy</option>
+                </select>
+              </div>
 
               <button
-                disabled
-                className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white opacity-60"
+                onClick={runMultiAgentAdjudicator}
+                disabled={scoring || investigating}
+                className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-700 disabled:opacity-50"
               >
-                <ShieldCheck className="h-4 w-4" />
-                Run Multi-Agent Policy Adjudicator (Slice 3)
+                {investigating ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <ShieldCheck className="h-4 w-4" />
+                )}
+                {investigating ? "Adjudicating..." : "Run Multi-Agent Policy Adjudicator"}
               </button>
             </div>
           </div>
