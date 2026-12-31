@@ -1,4 +1,7 @@
 # AegisLedger — LLM-Powered Fintech Risk, Fraud Ring & Underwriting Platform
+> **Live App:** https://aegisledger-eight.vercel.app/  
+> **Backend API Health:** https://aegisledger-api.onrender.com/health  
+> *(Hosted on Render's $0 free tier—if the backend has been idle for 15 minutes, the first load takes ~45 seconds while the engine wakes up.)*
 
 AegisLedger is an end-to-end, zero-cost-cloud fintech risk and underwriting workbench combining **SQL velocity telemetry**, **2-hop NetworkX identity graphs**, a **PyTorch Tabular MLP (`safetensors`) + LightGBM** risk engine, **Neon PostgreSQL `pgvector` Hybrid RAG**, **MCP-style risk tools**, a **LangGraph multi-agent adjudicator**, a **Human-in-the-Loop (HITL) escalation queue**, and a **50-scenario evaluation & guardrail benchmark**.
 
